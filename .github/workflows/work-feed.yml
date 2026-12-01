@@ -1,0 +1,48 @@
+# «شغلنا» runner: every 20 minutes it prepares the client videos A2Z OPS has delivered (web copies + a cover), attaches
+# them to this repo's release, and OPS puts them on https://a2zstudioss.com/ar/work. See scripts/work-feed.mjs and the README.
+# To stop it: Actions → work-feed → "Disable workflow" (or switch it off in OPS «المحتوى» → «الموقع»).
+name: work-feed
+
+on:
+  schedule:
+    - cron: "4,24,44 * * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Most videos this run (0 = as many as 40 minutes allow)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write   # attach files to the release
+  id-token: write   # GitHub's signed token, the only way OPS lets this run in
+
+concurrency:
+  group: work-feed
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare new videos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPS_URL: https://ops.a2zstudioss.com
+          WORK_LIMIT: ${{ inputs.limit || '0' }}
+        run: node scripts/work-feed.mjs
+
+      # GitHub switches off a schedule after 60 days without a commit; one small commit every ~45 days keeps it on.
+      - name: Keep the schedule on
+        if: always()
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            date -u +%FT%TZ > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive && git commit -m "Keep the work-feed schedule on" && git push
+          fi
