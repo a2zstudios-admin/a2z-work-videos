@@ -48,11 +48,23 @@ async function auth() {
   token = { value: json.value, at: Date.now() };
   return token.value;
 }
+// OPS restarts for a minute or two whenever it is updated: a call that gets no answer (or a 5xx) is tried again, 5 times
+// 30 seconds apart, before the run gives up on it.
+const RETRY_MS = Number(process.env.WORK_RETRY_MS) || 30000;
 async function ops(pathname, body) {
-  const response = await fetch(`${OPS}${pathname}`, { method: "POST", headers: { Authorization: `Bearer ${await auth()}`, "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-  const text = await response.text();
-  let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
-  return { status: response.status, json };
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const response = await fetch(`${OPS}${pathname}`, { method: "POST", headers: { Authorization: `Bearer ${await auth()}`, "Content-Type": "application/json" }, body: JSON.stringify(body || {}), signal: AbortSignal.timeout(90000) });
+      const text = await response.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
+      if (response.status >= 500 && attempt < 5) throw new Error(`OPS ${response.status}`);
+      return { status: response.status, json };
+    } catch (error) {
+      if (attempt >= 5) throw error;
+      console.log(`OPS did not answer (${String(error?.message || error).slice(0, 80)}); trying again in ${Math.round(RETRY_MS / 1000)} s`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+    }
+  }
 }
 async function download(job, file) {
   const response = await fetch(`${OPS}${job.source}`, { headers: { Authorization: `Bearer ${await auth()}` } });
@@ -105,7 +117,10 @@ async function prepare(job, maxSeconds) {
   const original = path.join(dir, "original");
   const out = { master: path.join(dir, `${job.id}.mp4`), light: path.join(dir, `${job.id}-720.mp4`), cover: path.join(dir, `${job.id}-c.jpg`) };
   const report = async (result) => {
-    const reply = await ops("/api/work-runner/done", { id: job.id, ...result });
+    // OPS not answering at all: the video stays taken for an hour, then it is handed out again.
+    let reply;
+    try { reply = await ops("/api/work-runner/done", { id: job.id, ...result }); }
+    catch (error) { console.log(`${job.id}: could not tell OPS (${String(error?.message || error).slice(0, 80)}); it comes back in an hour`); return null; }
     console.log(`${job.id}: ${result.ok ? `on ${result.tag}, ${Math.round(result.seconds)} s, ${result.width}x${result.height}` : `${result.skip ? "set aside" : "not done"} (${result.error})`} → OPS ${reply.status} ${reply.json?.status || reply.json?.error || ""}`);
     return reply;
   };
@@ -145,10 +160,12 @@ function ffmpegReady() {
 
 async function main() {
   await mkdir(scratch, { recursive: true });
-  let done = 0, ffmpeg = false, cleaned = false, empty = false;
+  let done = 0, ffmpeg = false, cleaned = false, empty = false, stalled = "";
   while (Date.now() - started < BUDGET_MS && (!LIMIT || done < LIMIT)) {
-    const reply = await ops("/api/work-runner/claim", { limit: 1, note: `run ${process.env.GITHUB_RUN_ID || "local"}` });
-    if (reply.status !== 200 || !reply.json?.ok) throw new Error(`OPS answered ${reply.status} ${reply.json?.reason || reply.json?.error || ""}`);
+    let reply;
+    try { reply = await ops("/api/work-runner/claim", { limit: 1, note: `run ${process.env.GITHUB_RUN_ID || "local"}` }); }
+    catch (error) { stalled = String(error?.message || error).slice(0, 120); break; }
+    if (reply.status !== 200 || !reply.json?.ok) { stalled = `OPS answered ${reply.status} ${reply.json?.reason || reply.json?.error || ""}`.trim(); break; }
     const { jobs = [], removals = [], maxSeconds = 600 } = reply.json;
     if (!cleaned && removals.length) {
       deleteFiles(removals);
@@ -160,11 +177,16 @@ async function main() {
     if (!ffmpeg) { ffmpegReady(); ffmpeg = true; }
     for (const job of jobs) { await prepare(job, maxSeconds); done += 1; }
   }
-  console.log(done ? `prepared ${done} video(s) in ${Math.round((Date.now() - started) / 1000)} s` : "nothing new");
-  // Out of time with videos still waiting (never on a run asked for a set number): the workflow starts the next run.
-  const more = !empty && !LIMIT && Date.now() - started >= BUDGET_MS;
+  console.log(done ? `prepared ${done} video(s) in ${Math.round((Date.now() - started) / 1000)} s` : stalled ? "nothing prepared" : "nothing new");
+  if (stalled) console.log(`stopped early: ${stalled}`);
+  // The workflow starts the next run (never for a run asked for a set number) when the time ran out with videos still
+  // waiting, or when OPS stopped answering after this run had made progress (OPS was most likely being updated).
+  // A run that got nothing done because OPS did not answer ends the chain and is marked failed; the schedule picks it up.
+  const timeUp = Date.now() - started >= BUDGET_MS;
+  const more = !LIMIT && (stalled ? done > 0 : timeUp && !empty);
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `more=${more}\n`);
   if (more) console.log("more videos are waiting: the next run starts now");
+  if (stalled && !done) process.exitCode = 1;
 }
 
 main().catch((error) => { console.error(`stopped: ${error?.message || error}`); process.exit(1); });
