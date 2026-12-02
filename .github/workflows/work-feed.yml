@@ -1,5 +1,6 @@
-# «شغلنا» runner: every 20 minutes it prepares the client videos A2Z OPS has delivered (web copies + a cover), attaches
-# them to this repo's release, and OPS puts them on https://a2zstudioss.com/ar/work. See scripts/work-feed.mjs and the README.
+# «شغلنا» runner: it prepares the client videos A2Z OPS has delivered (web copies + a cover), attaches them to this repo's
+# release, and OPS puts them on https://a2zstudioss.com/ar/work. See scripts/work-feed.mjs and the README.
+# GitHub fires the schedule only now and then, so while videos are still waiting each run starts the next one.
 # To stop it: Actions → work-feed → "Disable workflow" (or switch it off in OPS «المحتوى» → «الموقع»).
 name: work-feed
 
@@ -16,6 +17,7 @@ on:
 permissions:
   contents: write   # attach files to the release
   id-token: write   # GitHub's signed token, the only way OPS lets this run in
+  actions: write    # start the next run while videos are still waiting
 
 concurrency:
   group: work-feed
@@ -29,11 +31,18 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Prepare new videos
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
           OPS_URL: https://ops.a2zstudioss.com
           WORK_LIMIT: ${{ inputs.limit || '0' }}
         run: node scripts/work-feed.mjs
+
+      - name: Start the next run
+        if: steps.prepare.outputs.more == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run work-feed.yml --ref main -R "$GITHUB_REPOSITORY"
 
       # GitHub switches off a schedule after 60 days without a commit; one small commit every ~45 days keeps it on.
       - name: Keep the schedule on
