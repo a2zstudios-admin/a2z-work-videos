@@ -2,12 +2,14 @@
 // delivered client video, downloads it from OPS, makes the web copies the website serves (Full HD, a 720p copy and a cover),
 // attaches them to this repo's release and tells OPS. OPS checks the files are really there before the video shows on
 // https://a2zstudioss.com/ar/work. It also deletes the files of videos whose client said no.
+// GitHub fires the schedule only now and then (once in the first 21 hours), so a run that ends with videos still waiting
+// says `more=true` and the workflow starts the next run at once; the chain stops when OPS has nothing left.
 //
 // OPS knows this run is ours from GitHub's signed OpenID Connect token (no password or key anywhere).
 // The logs of a public repo are public: only video ids and numbers are printed, never a file or client name.
 import { spawnSync } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { appendFile, mkdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -143,7 +145,7 @@ function ffmpegReady() {
 
 async function main() {
   await mkdir(scratch, { recursive: true });
-  let done = 0, ffmpeg = false, cleaned = false;
+  let done = 0, ffmpeg = false, cleaned = false, empty = false;
   while (Date.now() - started < BUDGET_MS && (!LIMIT || done < LIMIT)) {
     const reply = await ops("/api/work-runner/claim", { limit: 1, note: `run ${process.env.GITHUB_RUN_ID || "local"}` });
     if (reply.status !== 200 || !reply.json?.ok) throw new Error(`OPS answered ${reply.status} ${reply.json?.reason || reply.json?.error || ""}`);
@@ -154,11 +156,15 @@ async function main() {
       console.log(`deleted the files of ${removals.length} video(s) whose client said no → OPS ${confirm.status}`);
       cleaned = true;
     }
-    if (!jobs.length) break;
+    if (!jobs.length) { empty = true; break; }
     if (!ffmpeg) { ffmpegReady(); ffmpeg = true; }
     for (const job of jobs) { await prepare(job, maxSeconds); done += 1; }
   }
   console.log(done ? `prepared ${done} video(s) in ${Math.round((Date.now() - started) / 1000)} s` : "nothing new");
+  // Out of time with videos still waiting (never on a run asked for a set number): the workflow starts the next run.
+  const more = !empty && !LIMIT && Date.now() - started >= BUDGET_MS;
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `more=${more}\n`);
+  if (more) console.log("more videos are waiting: the next run starts now");
 }
 
 main().catch((error) => { console.error(`stopped: ${error?.message || error}`); process.exit(1); });
